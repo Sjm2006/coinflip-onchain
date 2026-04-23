@@ -4,11 +4,10 @@ import {
   signTransaction,
   isConnected as freighterIsConnected,
 } from "@stellar/freighter-api";
+import * as StellarSdk from "@stellar/stellar-sdk";
 import {
-  SorobanRpc,
   TransactionBuilder,
   Contract,
-  Networks,
   xdr,
   nativeToScVal,
   Address,
@@ -16,8 +15,13 @@ import {
 } from "@stellar/stellar-sdk";
 import { CONTRACT_ID, SOROBAN_RPC_URL, NETWORK_PASSPHRASE } from "../config";
 
-// ✅ Use SorobanRpc.Server (not the old standalone Server)
-const server = new SorobanRpc.Server(SOROBAN_RPC_URL, { allowHttp: false });
+const SorobanRpc =
+  StellarSdk.SorobanRpc ??
+  StellarSdk.rpc ??
+  StellarSdk.default?.SorobanRpc;
+
+const ServerClass = SorobanRpc?.Server ?? SorobanRpc?.RpcServer;
+const server = new ServerClass(SOROBAN_RPC_URL, { allowHttp: false });
 
 function isValidContractId(id) {
   return (
@@ -27,7 +31,6 @@ function isValidContractId(id) {
   );
 }
 
-// ✅ Contract only takes contractId — no server argument
 const contract = isValidContractId(CONTRACT_ID)
   ? new Contract(CONTRACT_ID)
   : null;
@@ -38,9 +41,6 @@ const contract = isValidContractId(CONTRACT_ID)
 export async function connectFreighter() {
   try {
     const availability = await freighterIsConnected();
-    if (availability?.error) {
-      console.error("Freighter availability check failed", availability.error);
-    }
 
     if (
       !availability?.isConnected &&
@@ -48,14 +48,12 @@ export async function connectFreighter() {
     ) {
       return {
         publicKey: "",
-        error:
-          "Freighter wallet is not installed or not available in this browser. Install Freighter and try again.",
+        error: "Freighter wallet is not installed. Install it from freighter.app and try again.",
       };
     }
 
     const access = await requestAccess();
     if (access?.error) {
-      console.error("Freighter access error", access.error);
       return {
         publicKey: "",
         error: access.error.message || "Unable to connect to Freighter.",
@@ -66,30 +64,21 @@ export async function connectFreighter() {
     if (!publicKey) {
       const current = await getAddress();
       if (current?.error) {
-        console.error("Freighter getAddress error", current.error);
         return {
           publicKey: "",
-          error:
-            current.error.message || "Unable to read Freighter public key.",
+          error: current.error.message || "Unable to read Freighter public key.",
         };
       }
       publicKey = current.address || "";
     }
 
     if (!publicKey) {
-      return {
-        publicKey: "",
-        error: "Freighter did not return an account address.",
-      };
+      return { publicKey: "", error: "Freighter did not return an account address." };
     }
 
     return { publicKey };
   } catch (error) {
-    console.error("Freighter connection failed", error);
-    return {
-      publicKey: "",
-      error: error?.message || "Freighter connection failed.",
-    };
+    return { publicKey: "", error: error?.message || "Freighter connection failed." };
   }
 }
 
@@ -99,7 +88,7 @@ export async function connectFreighter() {
 function parseHorizonError(error) {
   const message = error?.message || "";
   if (message.includes("404")) {
-    return "Testnet account not found. Fund the connected public key with Friendbot (https://friendbot.stellar.org) and retry.";
+    return "Testnet account not found. Fund your key at https://friendbot.stellar.org and retry.";
   }
   return message || "Soroban request failed. See the console for details.";
 }
@@ -108,52 +97,82 @@ async function getSourceAccount(publicKey) {
   try {
     return await server.getAccount(publicKey);
   } catch (error) {
-    const friendly = parseHorizonError(error);
-    console.error("Failed to fetch account from Soroban RPC", error);
-    throw new Error(friendly);
+    throw new Error(parseHorizonError(error));
   }
 }
 
-/**
- * Sign and send a transaction, then poll until it is confirmed or failed.
- * Returns the full GetTransactionResponse.
- */
 async function signAndSendTransaction(tx, publicKey) {
-  // 1. Simulate first to get the proper resource footprint
+  // 1. Simulate
   const simResult = await server.simulateTransaction(tx);
   if (SorobanRpc.Api.isSimulationError(simResult)) {
+    throw new Error(`Simulation failed: ${simResult.error}`);
+  }
+
+  // 2. Assemble
+  const assembleResult = SorobanRpc.assembleTransaction(tx, simResult);
+
+  // ── DEBUG: log exactly what assembleTransaction returned ──
+  console.log("assembleResult type:", typeof assembleResult);
+  console.log("assembleResult constructor:", assembleResult?.constructor?.name);
+  console.log("has .build:", typeof assembleResult?.build);
+  console.log("has .toXDR:", typeof assembleResult?.toXDR);
+  console.log("has .toEnvelope:", typeof assembleResult?.toEnvelope);
+  console.log("keys:", Object.getOwnPropertyNames(Object.getPrototypeOf(assembleResult)));
+
+  // 3. Get the final Transaction object — try every known path
+  let finalTx = assembleResult;
+
+  // Path A: it's a TransactionBuilder — call .build()
+  if (typeof finalTx.build === "function") {
+    console.log("Taking path A: calling .build()");
+    finalTx = finalTx.build();
+    console.log("After .build() — constructor:", finalTx?.constructor?.name);
+    console.log("After .build() — has .toXDR:", typeof finalTx?.toXDR);
+    console.log("After .build() — has .toEnvelope:", typeof finalTx?.toEnvelope);
+  }
+
+  // 4. Get XDR envelope string
+  let envelopeXdr;
+
+  if (typeof finalTx.toEnvelope === "function") {
+    console.log("Getting XDR via toEnvelope()");
+    envelopeXdr = finalTx.toEnvelope().toXDR("base64");
+  } else if (typeof finalTx.toXDR === "function") {
+    console.log("Getting XDR via toXDR()");
+    envelopeXdr = finalTx.toXDR("base64");
+  } else {
+    // Last resort: use stellar-base TransactionBuilder.fromXDR round-trip
+    console.error("NEITHER toEnvelope NOR toXDR found on finalTx!");
+    console.error("finalTx keys:", Object.getOwnPropertyNames(Object.getPrototypeOf(finalTx)));
     throw new Error(
-      `Simulation failed: ${simResult.error}`
+      "Cannot get XDR from assembled transaction. " +
+      "Constructor: " + finalTx?.constructor?.name + ". " +
+      "Proto methods: " + Object.getOwnPropertyNames(Object.getPrototypeOf(finalTx)).join(", ")
     );
   }
 
-  // 2. Assemble (adds soroban data / auth) then sign
-  const assembled = SorobanRpc.assembleTransaction(tx, simResult).build();
-  const envelopeXdr = assembled.toEnvelope().toXDR("base64");
-
+  // 5. Sign with Freighter
   const signed = await signTransaction(envelopeXdr, {
     networkPassphrase: NETWORK_PASSPHRASE,
     address: publicKey,
   });
 
   if (signed?.error) {
-    throw new Error(
-      signed.error.message || "Freighter rejected transaction signing."
-    );
-  }
-  if (!signed?.signedTxXdr) {
-    throw new Error("Failed to sign transaction with Freighter.");
+    throw new Error(signed.error.message || "Freighter rejected transaction signing.");
   }
 
-  // 3. Send
-  const sendResponse = await server.sendTransaction(signed.signedTxXdr);
+  const signedXdr = signed?.signedTxXdr ?? signed;
+  if (!signedXdr || typeof signedXdr !== "string") {
+    throw new Error("Failed to get signed XDR from Freighter.");
+  }
+
+  // 6. Send
+  const sendResponse = await server.sendTransaction(signedXdr);
   if (sendResponse.status === "ERROR") {
-    throw new Error(
-      `Transaction submission error: ${JSON.stringify(sendResponse.errorResult)}`
-    );
+    throw new Error(`Transaction submission error: ${JSON.stringify(sendResponse.errorResult)}`);
   }
 
-  // 4. Poll for result
+  // 7. Poll for confirmation
   const txHash = sendResponse.hash;
   let getResponse;
   for (let i = 0; i < 20; i++) {
@@ -171,29 +190,19 @@ async function signAndSendTransaction(tx, publicKey) {
     throw new Error(`Transaction failed on-chain. Result: ${getResponse.resultXdr}`);
   }
 
-  return getResponse; // status === SUCCESS
+  return getResponse;
 }
 
 // ─────────────────────────────────────────────
 // Contract calls
 // ─────────────────────────────────────────────
-
-/**
- * Play the coin flip.
- * @param {string} publicKey - player's Stellar public key
- * @param {string} seed      - any non-empty string seed
- * @param {boolean} choice   - true = heads, false = tails
- */
 export async function playCoinFlip(publicKey, seed, choice) {
   if (!contract) {
-    throw new Error(
-      "Contract ID is not configured. Update frontend/src/config.js with the deployed contract ID."
-    );
+    throw new Error("Contract ID is not configured. Update src/config.js.");
   }
 
   const sourceAccount = await getSourceAccount(publicKey);
 
-  // ✅ Correct ScVal encoding for each argument type
   const tx = new TransactionBuilder(sourceAccount, {
     fee: BASE_FEE,
     networkPassphrase: NETWORK_PASSPHRASE,
@@ -201,11 +210,7 @@ export async function playCoinFlip(publicKey, seed, choice) {
     .addOperation(
       contract.call(
         "play_coin_flip",
-        // player address as ScVal Address
-        new Address(publicKey).toScVal(),
-        // seed as ScVal string
         nativeToScVal(seed, { type: "string" }),
-        // choice as ScVal bool
         nativeToScVal(choice, { type: "bool" })
       )
     )
@@ -214,12 +219,15 @@ export async function playCoinFlip(publicKey, seed, choice) {
 
   const result = await signAndSendTransaction(tx, publicKey);
 
-  // Parse the boolean return value from the contract
   let win = false;
   try {
     const retVal = result.returnValue;
     if (retVal) {
-      win = xdr.ScVal.fromXDR(retVal, "base64").value() === true;
+      if (typeof retVal === "string") {
+        win = xdr.ScVal.fromXDR(retVal, "base64").value() === true;
+      } else if (typeof retVal.value === "function") {
+        win = retVal.value() === true;
+      }
     }
   } catch (e) {
     console.warn("Could not parse contract return value", e);
@@ -228,84 +236,54 @@ export async function playCoinFlip(publicKey, seed, choice) {
   return { win, details: result };
 }
 
-/**
- * Read per-player stats (wins, losses) from the contract.
- */
 export async function getUserStats(publicKey) {
-  if (!contract) {
-    throw new Error(
-      "Contract ID is not configured. Update frontend/src/config.js with the deployed contract ID."
-    );
-  }
-
-  const sourceAccount = await getSourceAccount(publicKey);
-
-  const tx = new TransactionBuilder(sourceAccount, {
-    fee: BASE_FEE,
-    networkPassphrase: NETWORK_PASSPHRASE,
-  })
-    .addOperation(
-      contract.call(
-        "get_user_stats",
-        // ✅ Correct: pass Address ScVal, not raw decoded bytes
-        new Address(publicKey).toScVal()
-      )
-    )
-    .setTimeout(30)
-    .build();
-
-  const simulated = await server.simulateTransaction(tx);
-  if (SorobanRpc.Api.isSimulationError(simulated)) {
-    console.error("Simulation error for get_user_stats", simulated.error);
-    return { wins: 0, losses: 0 };
-  }
-
-  // The contract returns (i128, i128) as a tuple / struct
+  if (!contract) return { wins: 0, losses: 0 };
   try {
+    const sourceAccount = await getSourceAccount(publicKey);
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(contract.call("get_user_stats", new Address(publicKey).toScVal()))
+      .setTimeout(30)
+      .build();
+
+    const simulated = await server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(simulated)) return { wins: 0, losses: 0 };
+
     const retXdr = simulated.result?.retval;
     if (!retXdr) return { wins: 0, losses: 0 };
     const val = retXdr.value();
-    const wins = Number(val?.[0]?.value?.() ?? 0);
-    const losses = Number(val?.[1]?.value?.() ?? 0);
-    return { wins, losses };
+    return {
+      wins: Number(val?.[0]?.value?.() ?? 0),
+      losses: Number(val?.[1]?.value?.() ?? 0),
+    };
   } catch (e) {
-    console.warn("Could not parse get_user_stats result", e);
+    console.warn("getUserStats failed", e);
     return { wins: 0, losses: 0 };
   }
 }
 
-/**
- * Read the global total games counter from the contract.
- */
 export async function getTotalGames(publicKey) {
-  if (!contract) {
-    throw new Error(
-      "Contract ID is not configured. Update frontend/src/config.js with the deployed contract ID."
-    );
-  }
-
-  const sourceAccount = await getSourceAccount(publicKey);
-
-  const tx = new TransactionBuilder(sourceAccount, {
-    fee: BASE_FEE,
-    networkPassphrase: NETWORK_PASSPHRASE,
-  })
-    .addOperation(contract.call("get_total_games"))
-    .setTimeout(30)
-    .build();
-
-  const simulated = await server.simulateTransaction(tx);
-  if (SorobanRpc.Api.isSimulationError(simulated)) {
-    console.error("Simulation error for get_total_games", simulated.error);
-    return 0;
-  }
-
+  if (!contract) return 0;
   try {
+    const sourceAccount = await getSourceAccount(publicKey);
+    const tx = new TransactionBuilder(sourceAccount, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(contract.call("get_total_games"))
+      .setTimeout(30)
+      .build();
+
+    const simulated = await server.simulateTransaction(tx);
+    if (SorobanRpc.Api.isSimulationError(simulated)) return 0;
+
     const retXdr = simulated.result?.retval;
     if (!retXdr) return 0;
     return Number(retXdr.value() ?? 0);
   } catch (e) {
-    console.warn("Could not parse get_total_games result", e);
+    console.warn("getTotalGames failed", e);
     return 0;
   }
 }
